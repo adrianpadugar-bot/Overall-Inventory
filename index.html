@@ -1768,19 +1768,10 @@ function computeSessionStats(session){
 }
 function renderCycleCount(){
   const el = document.getElementById("content");
-  if(isOverall()){
-    el.innerHTML = `
-      <div class="card card-pad" style="text-align:center;padding:40px 20px;">
-        ${icon("sites")}
-        <h3 style="font-family:var(--font-display);font-size:18px;margin:14px 0 6px 0;">Pick a site to run a cycle count</h3>
-        <p style="margin:0 0 16px 0;color:var(--text-dim);font-size:12.5px;">Cycle counts freeze on-hand quantities for one site at a time. Switch out of "Overall" using the site selector at the top of the screen.</p>
-      </div>
-    `;
-    return;
-  }
+  if(ccViewSessionId){ renderSessionDetail(ccViewSessionId); return; }
+  if(isOverall()){ renderOverallCycleCountDashboard(); return; }
   const active = getActiveSession();
   if(active){ renderActiveSession(active); return; }
-  if(ccViewSessionId){ renderSessionDetail(ccViewSessionId); return; }
 
   const completed = scopedCcSessions().filter(s=>s.status==="completed").sort((a,b)=>b.date.localeCompare(a.date));
   el.innerHTML = `
@@ -1818,6 +1809,76 @@ function startCycleCountSession(){
   db.ccSessions.push(session);
   renderCycleCount();
   toast("Cycle count started — system quantities frozen for today");
+}
+/* Aggregated cross-site view shown when the topbar scope is "Overall".
+   Cycle counts themselves are still run one site at a time — this
+   dashboard summarizes every site's status and lets you jump into one. */
+function renderOverallCycleCountDashboard(){
+  const el = document.getElementById("content");
+  const allCompleted = db.ccSessions.filter(s=>s.status==="completed").sort((a,b)=>b.date.localeCompare(a.date));
+  const perSite = db.sites.map(site=>{
+    const sessions = db.ccSessions.filter(s=>String(s.site)===String(site.id));
+    const active = sessions.find(s=>s.status==="in-progress");
+    const completed = sessions.filter(s=>s.status==="completed").sort((a,b)=>b.date.localeCompare(a.date));
+    const last = completed[0];
+    const stats = last ? computeSessionStats(last) : null;
+    return {site, active, last, stats};
+  });
+  const totalCompleted = allCompleted.length;
+  const avgAccuracy = totalCompleted ? allCompleted.reduce((a,s)=>a+computeSessionStats(s).accuracyRate,0)/totalCompleted : 0;
+  const activeCount = perSite.filter(p=>p.active).length;
+  const neverCounted = perSite.filter(p=>!p.last && !p.active).length;
+
+  el.innerHTML = `
+    <div class="kpi-row">
+      <div class="kpi accent-bar"><div class="label">Sites</div><div class="value">${fmtInt(db.sites.length)}</div><div class="sub">${fmtInt(activeSites().length)} active</div></div>
+      <div class="kpi crit-bar"><div class="label">Counts In Progress</div><div class="value">${fmtInt(activeCount)}</div><div class="sub">Across all sites</div></div>
+      <div class="kpi good-bar"><div class="label">Avg. Accuracy Rate</div><div class="value">${totalCompleted ? avgAccuracy.toFixed(1)+"%" : "—"}</div><div class="sub">${fmtInt(totalCompleted)} completed session(s)</div></div>
+      <div class="kpi none-bar"><div class="label">Sites Never Counted</div><div class="value">${fmtInt(neverCounted)}</div><div class="sub">No cycle count on record</div></div>
+    </div>
+
+    <div class="section-head"><h3 style="font-size:16px;">Cycle count status by site</h3><p>Pick a site to start, resume, or review its cycle counts.</p></div>
+    <div class="table-wrap" style="margin-bottom:22px;">
+      <table>
+        <thead><tr><th>Site</th><th>Status</th><th>Last Completed</th><th>Last Accuracy Rate</th><th></th></tr></thead>
+        <tbody>${perSite.length ? perSite.map(p=>`
+          <tr>
+            <td>${esc(p.site.name)}</td>
+            <td>${p.active ? `<span class="badge badge-critical">In Progress</span>` : (p.last ? `<span class="badge badge-good">Up to date</span>` : `<span class="badge badge-inactive">Never counted</span>`)}</td>
+            <td class="mono">${p.last ? p.last.date : "—"}</td>
+            <td class="mono" style="color:var(--good);font-weight:700;">${p.stats ? p.stats.accuracyRate.toFixed(1)+"%" : "—"}</td>
+            <td><button class="btn btn-sm" data-goto-site="${p.site.id}">${p.active ? "Resume Count" : "Open Site"}</button></td>
+          </tr>
+        `).join("") : `<tr><td colspan="5" style="color:var(--text-faint)">No sites yet — add one in Site Management.</td></tr>`}</tbody>
+      </table>
+    </div>
+
+    <div class="section-head"><h3 style="font-size:16px;">All completed cycle counts</h3></div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Site</th><th>Date</th><th>SKUs Counted</th><th>Accuracy Rate</th><th>Damaged Rate</th><th>Unrecorded Rate</th><th></th></tr></thead>
+        <tbody>${allCompleted.length ? allCompleted.map(s=>{
+          const st = computeSessionStats(s);
+          return `<tr>
+            <td><span class="pill">${esc(siteName(s.site))}</span></td>
+            <td class="mono">${s.date}</td>
+            <td class="mono">${st.total}</td>
+            <td class="mono" style="color:var(--good);font-weight:700;">${st.accuracyRate.toFixed(1)}%</td>
+            <td class="mono" style="color:var(--critical);">${st.damagedRate.toFixed(1)}%</td>
+            <td class="mono" style="color:var(--none);">${st.unrecordedRate.toFixed(1)}%</td>
+            <td><button class="btn btn-sm" data-view="${s.id}">View</button></td>
+          </tr>`;
+        }).join("") : `<tr><td colspan="7" style="color:var(--text-faint)">No completed cycle counts yet across any site.</td></tr>`}</tbody>
+      </table>
+    </div>
+  `;
+  el.querySelectorAll("[data-goto-site]").forEach(b=>b.addEventListener("click", ()=>{
+    currentSite = String(b.dataset.gotoSite);
+    populateSiteScopeSelect();
+    toast(`Now viewing: ${siteName(currentSite)}`);
+    goTo("cyclecount");
+  }));
+  el.querySelectorAll("[data-view]").forEach(b=>b.addEventListener("click", ()=>{ ccViewSessionId=parseInt(b.dataset.view); renderCycleCount(); }));
 }
 function renderActiveSession(session){
   const el = document.getElementById("content");
